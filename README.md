@@ -25,8 +25,8 @@ pages stay well under it, but a large page's paint or load runs as one call,
 and the player looks frozen while it works.
 
 In a web page, Ruffle follows the browser's CORS rules, so most sites won't
-load. The demo works around this with a service worker (`docs/sw.js`) that
-serves bundled pages under the fictional host `demo.tinybrowser.test`.
+load. The demo starts on bundled pages in `docs/sites/demo/`, which are
+served from the same site, so they need no proxy.
 
 ## Speed (native Ruffle desktop)
 

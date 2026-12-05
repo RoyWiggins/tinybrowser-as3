@@ -18,33 +18,24 @@
 <body>
 <header>
   <h1>tinybrowser-as3</h1>
-  <p>The <a href="https://github.com/tinybrowser-dev/tinybrowser">tinybrowser</a> engine (Rust: html5ever, Stylo, Taffy, tiny-skia) compiled to WebAssembly, then to Flash AVM2 bytecode, running in <a href="https://ruffle.rs">Ruffle</a>. JavaScript is turned off. Expect a few seconds to boot and a few seconds per page.</p>
+  <p>The <a href="https://github.com/tinybrowser-dev/tinybrowser">tinybrowser</a> engine (Rust: html5ever, Stylo, Taffy, tiny-skia) compiled to WebAssembly, then to Flash AVM2 bytecode, running in <a href="https://ruffle.rs">Ruffle</a>. JavaScript is turned off. Each page takes a few seconds to load and paint.</p>
 </header>
 <div id="stage"></div>
 <div id="status">Starting...</div>
 <footer>
-  Demo pages come from a service worker under the fictional host <code>demo.tinybrowser.test</code>, so no proxy is needed. Other sites load only if they send CORS headers. In <a href="https://ruffle.rs/downloads">Ruffle desktop</a> any site works: <code>ruffle -m 100000 tinybrowser.swf</code>.
+  The demo pages are plain files on this site. Other sites load only if they send CORS headers. In <a href="https://ruffle.rs/downloads">Ruffle desktop</a> any site works: <code>ruffle -m 100000 tinybrowser.swf</code>.
   Source: <a href="https://github.com/RoyWiggins/tinybrowser-as3">github.com/RoyWiggins/tinybrowser-as3</a>.
 </footer>
 <script>
   const params = new URLSearchParams(location.search);
   const RUFFLE = params.get("ruffle") || "https://cdn.jsdelivr.net/npm/@ruffle-rs/ruffle@0.8.0/ruffle.js";
-  const START = params.get("url") || "https://demo.tinybrowser.test/";
+  // The demo pages live on this site, so they load like any same-origin
+  // file: no proxy, no CORS. Relative links between them work too.
+  const START = params.get("url") || new URL("sites/demo/", location.href).href;
   const status = (t) => (document.getElementById("status").textContent = t);
 
-  async function serviceWorkerReady() {
-    if (!("serviceWorker" in navigator)) return false;
-    await navigator.serviceWorker.register("sw.js");
-    await navigator.serviceWorker.ready;
-    if (!navigator.serviceWorker.controller) {
-      // First visit: wait for clients.claim() to hand this page to the worker.
-      await new Promise((resolve) => {
-        navigator.serviceWorker.addEventListener("controllerchange", resolve, { once: true });
-        setTimeout(resolve, 3000);
-      });
-    }
-    return !!navigator.serviceWorker.controller;
-  }
+  // An earlier version of this demo used a service worker; drop it.
+  navigator.serviceWorker?.getRegistrations?.().then((rs) => rs.forEach((r) => r.unregister())).catch(() => {});
 
   function loadScript(src) {
     return new Promise((resolve, reject) => {
@@ -55,13 +46,11 @@
   }
 
   (async () => {
-    const swOk = await serviceWorkerReady().catch(() => false);
-    if (!swOk) status("Service worker unavailable: the bundled demo pages will not load.");
     window.RufflePlayer = window.RufflePlayer || {};
     window.RufflePlayer.config = {
       autoplay: "on", unmuteOverlay: "hidden", splashScreen: true, letterbox: "off",
       contextMenu: "on", warnOnUnsupportedContent: false, showSwfDownload: true,
-      // Booting the engine runs for seconds in one call; Flash's 15 s script
+      // A large page can paint or load in one long call; Flash's 15 s script
       // limit would stop it.
       maxExecutionDuration: 100000,
       logLevel: "warn",
@@ -73,9 +62,9 @@
     player.style.width = "800px";
     player.style.height = "600px";
     document.getElementById("stage").appendChild(player);
-    if (swOk) status("Downloading tinybrowser.swf (6 MB)...");
+    status("Downloading tinybrowser.swf (6 MB)...");
     await player.ruffle().load({ url: "tinybrowser.swf", parameters: { url: START } });
-    if (swOk) status("Running. The engine needs a few seconds to boot; the player freezes while it works. Click links, or type a URL and press Enter.");
+    status("Running. The first page appears after a few seconds. Click links, or type a URL and press Enter.");
   })().catch((e) => status("Failed to start: " + e));
 </script>
 </body>
