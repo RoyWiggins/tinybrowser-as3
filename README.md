@@ -34,8 +34,6 @@ The SWF also runs in Adobe Flash Player 32 (tested with the standalone debug
 projector), and paints faster there: 0.1–0.4 s instead of 0.2–1 s, and a
 page with a stylesheet and an image loads about 1 s after pressing Enter.
 
-- The last Flash Player builds refuse to play content after 12 January 2021;
-  run them with a 2020 clock (for example `faketime '2020-12-01'`).
 - A local SWF can only fetch from servers that serve a `crossdomain.xml`.
   Add the SWF's folder to a file in
   `~/.macromedia/Flash_Player/#Security/FlashPlayerTrust/` to lift that.
