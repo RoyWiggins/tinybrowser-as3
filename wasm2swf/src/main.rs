@@ -1,6 +1,7 @@
 mod abc;
 mod compile;
 mod glue;
+mod glue_uk;
 mod module;
 mod swf;
 
@@ -27,6 +28,15 @@ fn main() {
     let out_path = &args[2];
     let compress = !args.iter().any(|a| a == "--no-compress");
     let loose_f32 = args.iter().any(|a| a == "--loose-f32");
+    let flag = |name: &str| args.iter().position(|a| a == name).map(|i| args[i + 1].clone());
+    let unkernel = flag("--host").as_deref() == Some("unkernel");
+    let initrd = flag("--initrd").map(|p| std::fs::read(p).expect("read initrd")).unwrap_or_default();
+    let uk = glue_uk::UkConfig {
+        reserve_pages: flag("--reserve-pages").map(|v| v.parse().unwrap()).unwrap_or(128),
+        total_pages: flag("--ram-mib").map(|v| v.parse::<i32>().unwrap() * 16).unwrap_or(96 * 16)
+            + flag("--reserve-pages").map(|v| v.parse().unwrap()).unwrap_or(128),
+        cmdline: flag("--cmdline").unwrap_or_else(|| "console=hvc0 rdinit=/init".into()),
+    };
     let m = Module::parse(&input);
     eprintln!(
         "wasm: {} types, {} imports, {} functions, {} globals, {} pages, {} data segs, table {}",
@@ -59,10 +69,18 @@ fn main() {
         (SLOT_BITMAP, "s_bitmap"),
         (SLOT_SPRITE, "s_sprite"),
         (SLOT_SCROLL, "s_scroll"),
+        (SLOT_FILLBUF, "s_fillbuf"),
+        (SLOT_FILLVAL, "s_fillval"),
     ];
     for (id, name) in slot_names {
         let n = abc.pool.pub_name(name);
         ctraits.push(Trait { name: n, kind: TraitKind::Slot { slot_id: id } });
+    }
+    if unkernel {
+        for &(id, name) in glue_uk::UK_SLOTS {
+            let n = abc.pool.pub_name(name);
+            ctraits.push(Trait { name: n, kind: TraitKind::Slot { slot_id: id } });
+        }
     }
     for (i, _) in m.globals.iter().enumerate() {
         let n = abc.pool.pub_name(&format!("g{i}"));
@@ -98,7 +116,14 @@ fn main() {
         numeric_helpers(&mut g);
         for (i, imp) in m.imports.iter().enumerate() {
             let sig = &m.types[imp.ty as usize];
-            import_shim(&mut g, i as u32, &imp.module, &imp.name, sig.params.len() as u32, !sig.results.is_empty());
+            let (np, hr) = (sig.params.len() as u32, !sig.results.is_empty());
+            if unkernel && glue_uk::import_shim(&mut g, &fname(i as u32), &imp.module, &imp.name, np, hr, &uk) {
+                continue;
+            }
+            import_shim(&mut g, i as u32, &imp.module, &imp.name, np, hr);
+        }
+        if unkernel {
+            glue_uk::host(&mut g, &uk);
         }
         if browser {
             fetch_handlers(&mut g);
@@ -107,7 +132,7 @@ fn main() {
         if browser {
             engine_start(&mut g);
         }
-        boot(&mut g, &m, browser);
+        boot(&mut g, &m, browser, if unkernel { Some(uk.total_pages) } else { None });
     }
 
     // Data blobs.
@@ -159,11 +184,12 @@ fn main() {
     let obj = abc.pool.pub_name("Object");
     let sprite = abc.pool.qname("flash.display", "Sprite");
     let bytearray = abc.pool.qname("flash.utils", "ByteArray");
-    let names = ["W", "Main", "DataBlob", "ElemBlob"];
-    let supers = [obj, sprite, bytearray, bytearray];
-    let iinits = [w_iinit, main_iinit, data_iinit, elem_iinit];
+    let initrd_iinit = ctor(&mut abc, "InitrdBlob", None);
+    let names = ["W", "Main", "DataBlob", "ElemBlob", "InitrdBlob"];
+    let supers = [obj, sprite, bytearray, bytearray, bytearray];
+    let iinits = [w_iinit, main_iinit, data_iinit, elem_iinit, initrd_iinit];
     let mut ctraits_opt = Some(ctraits);
-    for k in 0..4 {
+    for k in 0..5 {
         let name = abc.pool.pub_name(names[k]);
         let cinit = {
             let mm = abc.method("cinit", 0);
@@ -187,7 +213,7 @@ fn main() {
     let mut a = Asm::new(0);
     a.get_local(0);
     a.op(op::PUSHSCOPE);
-    for k in 0..4 {
+    for k in 0..5 {
         a.get_local(0);
         a.get_lex(supers[k]);
         a.new_class(k as u32);
@@ -197,7 +223,7 @@ fn main() {
     a.op(op::RETURNVOID);
     abc.body(sinit, a);
     abc.script_init = sinit;
-    for k in 0..4 {
+    for k in 0..5 {
         let n = abc.pool.pub_name(names[k]);
         abc.script_traits.push(Trait { name: n, kind: TraitKind::Class { slot_id: k as u32 + 1, class: k as u32 } });
     }
@@ -209,8 +235,8 @@ fn main() {
         height: STAGE_H as u32,
         fps: 30,
         abc: abc_bytes,
-        binaries: vec![(1, data_blob), (2, elem_blob)],
-        symbols: vec![(1, "DataBlob".into()), (2, "ElemBlob".into()), (0, "Main".into())],
+        binaries: vec![(1, data_blob), (2, elem_blob), (3, if initrd.is_empty() { vec![0] } else { initrd })],
+        symbols: vec![(1, "DataBlob".into()), (2, "ElemBlob".into()), (3, "InitrdBlob".into()), (0, "Main".into())],
     };
     let bytes = swf.write(compress);
     std::fs::write(out_path, &bytes).unwrap();
@@ -219,6 +245,8 @@ fn main() {
 
 fn engine_start(g: &mut G) {
     g.method("engine_start", 0, |g, a| {
+            g.s(a, "[boot] engine_start");
+            g.trace(a);
             g.recv(a);
             g.i(a, 0);
             let init = g.export("tbf_init");
@@ -236,6 +264,8 @@ fn engine_start(g: &mut G) {
             let tn = g.export("tbf_tab_new");
             g.callp(a, &tn, 4);
             g.set_slot(a, SLOT_TAB);
+            g.s(a, "[boot] tab created");
+            g.trace(a);
             // ?url= flashvar
             g.slot(a, SLOT_MAIN);
             g.get(a, "loaderInfo");
@@ -261,8 +291,8 @@ fn engine_start(g: &mut G) {
     });
 }
 
-fn boot(g: &mut G, m: &Module, browser: bool) {
-    let pages = m.memory_pages.max(1) as i32;
+fn boot(g: &mut G, m: &Module, browser: bool, uk_pages: Option<i32>) {
+    let pages = uk_pages.unwrap_or(m.memory_pages.max(1) as i32);
     let data: Vec<(u32, usize)> = m.data.iter().map(|(o, b)| (*o, b.len())).collect();
     let elems: Vec<(u32, usize)> = m.elems.iter().map(|(o, v)| (*o, v.len())).collect();
     g.method("boot", 1, |g, a| {
@@ -361,6 +391,12 @@ fn boot(g: &mut G, m: &Module, browser: bool) {
         if let Some(s) = m.start {
             g.recv(a);
             g.callv(a, &fname(s), 0);
+        }
+        if uk_pages.is_some() {
+            g.recv(a);
+            g.callv(a, "uk_setup", 0);
+            a.op(op::RETURNVOID);
+            return;
         }
         for e in ["_initialize", "_start"] {
             if g.has_export(e) {

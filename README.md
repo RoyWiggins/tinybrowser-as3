@@ -20,10 +20,9 @@ ruffle -m 100000 docs/tinybrowser.swf
 ruffle -m 100000 -Purl=https://example.com/ docs/tinybrowser.swf
 ```
 
-`-m 100000` raises Ruffle's script time limit. Ruffle desktop stops any script
-that runs longer than 15 seconds, and a single paint or page load runs as one
-long call. While a page loads or paints, the player looks frozen. That's
-expected.
+`-m 100000` raises Ruffle's script time limit (15 seconds by default). Normal
+pages stay well under it, but a large page's paint or load runs as one call,
+and the player looks frozen while it works.
 
 In a web page, Ruffle follows the browser's CORS rules, so most sites won't
 load. The demo works around this with a service worker (`docs/sw.js`) that
@@ -31,14 +30,25 @@ serves bundled pages under the fictional host `demo.tinybrowser.test`.
 
 ## Speed (native Ruffle desktop)
 
-Measured on a 2-core cloud VM with software GL, loading a small page with a
-stylesheet and an image:
+Measured on a 2-core cloud VM with software GL:
 
-| Stage | Time |
+| | Time after launch |
 |---|---|
-| Engine boot | ~4 s |
-| Fetch and parse a page | ~0.1–0.2 s per step |
-| Paint, 800×556 | 0.4–1.1 s |
+| Welcome page painted | 2.5 s |
+| Test page with a stylesheet and an image, fully loaded | 4.3 s |
+| Click a link → next page painted | ~5 s |
+| One paint, 800×556 | 0.2–1 s |
+
+Three fixes got here from about 45 s to first paint:
+
+- **Ruffle's optimizer.** Ruffle optimizes each method the first time it runs,
+  and its dead-store elimination pass takes minutes on huge methods. It skips
+  methods with exception handlers, so wasm2swf gives big methods a no-op one.
+- **No QuickJS at boot.** The HTML parser started a JavaScript realm before
+  the first token, even with scripting off.
+- **No QuickJS for the URL.** tinybrowser's `Tab::url()` evaluates
+  `location.href`, which starts the JS engine (about 20 s under Ruffle). The
+  address bar and link resolution read the session history instead.
 
 ## How it works
 
@@ -50,9 +60,9 @@ tinybrowser (Rust) ──cargo──▶ wasm32-wasip1 ──Binaryen──▶ i3
    `crates/wasm/src/flash.rs`, a flat C-style API (`tbf_*`) used in place of
    the component model, plus a frame scheduler. It also adds a switch that
    turns scripting off for every document, and keeps QuickJS from starting
-   when scripting is off. Before that change, boot took 38 s instead of 4 s.
-   Links are hit-tested natively, because tinybrowser's input pipeline runs
-   through JavaScript.
+   when scripting is off. Links are hit-tested natively, and the current URL
+   comes from the tab's session history, because tinybrowser's input pipeline
+   and `Tab::url()` both go through JavaScript.
 2. **Lowering** (`tools/lower.sh`). Binaryen's wasm2js passes rewrite every
    64-bit integer op into 32-bit ones, because AVM2 has no 64-bit ints.
 3. **wasm2swf** (`wasm2swf/`). A small compiler from wasm to ABC:

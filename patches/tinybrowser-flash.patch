@@ -87,10 +87,10 @@ index e844302..d99adc2 100644
  bytes = "1"
 diff --git a/crates/wasm/src/flash.rs b/crates/wasm/src/flash.rs
 new file mode 100644
-index 0000000..da0829b
+index 0000000..ddb46af
 --- /dev/null
 +++ b/crates/wasm/src/flash.rs
-@@ -0,0 +1,579 @@
+@@ -0,0 +1,592 @@
 +//! Flat C-ABI surface for the Flash (AVM2/Ruffle) build.
 +//!
 +//! The Flash host cannot speak the component model, so this module exposes a
@@ -315,9 +315,16 @@ index 0000000..da0829b
 +    set_result(out.into_bytes())
 +}
 +
++/// The tab's current URL, from its session history. (Tab::url() asks the
++/// JavaScript engine for location.href, which would start QuickJS.)
++fn current_url(t: &Tab) -> String {
++    let history = t.history.borrow();
++    history.entries.get(history.index).map(|e| e.url().to_owned()).unwrap_or_default()
++}
++
 +#[unsafe(no_mangle)]
 +pub extern "C" fn tbf_url(h: i32) -> i32 {
-+    let out = with_tab(h, |t| t.url().unwrap_or_default()).unwrap_or_default();
++    let out = with_tab(h, current_url).unwrap_or_default();
 +    set_result(out.into_bytes())
 +}
 +
@@ -373,7 +380,7 @@ index 0000000..da0829b
 +        let Ok(Some(r)) = t.node_box(link.clone()) else { continue };
 +        if x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height {
 +            let href = t.node_attributes(link).ok()?.into_iter().find(|(k, _)| k.eq_ignore_ascii_case("href"))?.1;
-+            let base = url::Url::parse(&t.url().ok()?).ok()?;
++            let base = url::Url::parse(&current_url(t)).ok()?;
 +            let mut target = base.join(href.trim()).ok()?;
 +            if !matches!(target.scheme(), "http" | "https") {
 +                return None;
@@ -577,18 +584,24 @@ index 0000000..da0829b
 +        let len = tbf_render(h, w, hh);
 +        log_line(format!("paint {w}x{hh} took {} ms", t0.elapsed().as_millis()));
 +        if len > 0 {
-+            RESULT.with(|r| {
-+                let r = r.borrow();
-+                FRAME.with(|f| {
-+                    let mut f = f.borrow_mut();
-+                    f.clear();
-+                    f.reserve(r.len());
-+                    for px in r.chunks_exact(4) {
-+                        // RGBA -> ARGB as a little-endian u32 = [b, g, r, a]
-+                        f.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-+                    }
-+                });
-+            });
++            // RGBA -> ARGB as little-endian words ([b, g, r, a]): swap bytes
++            // 0 and 2 of each pixel, in place, one u32 at a time. A per-byte
++            // or per-pixel Vec loop costs millions of calls under Ruffle.
++            let mut frame = RESULT.with(|r| std::mem::take(&mut *r.borrow_mut()));
++            // SAFETY: any bit pattern is a valid u32.
++            let (head, words, tail) = unsafe { frame.align_to_mut::<u32>() };
++            if head.is_empty() && tail.is_empty() {
++                for w in words.iter_mut() {
++                    let v = *w;
++                    *w = (v & 0xFF00_FF00) | ((v >> 16) & 0xFF) | ((v & 0xFF) << 16);
++                }
++            } else {
++                // Unaligned buffer (never seen in practice): slow path.
++                for px in frame.chunks_exact_mut(4) {
++                    px.swap(0, 2);
++                }
++            }
++            FRAME.with(|f| *f.borrow_mut() = frame);
 +            flags |= 1;
 +        } else {
 +            let err = RESULT.with(|r| String::from_utf8_lossy(&r.borrow()).into_owned());

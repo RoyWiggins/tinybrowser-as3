@@ -7,6 +7,6 @@
 set -e
 WASM_OPT=${WASM_OPT:-wasm-opt}
 exec "$WASM_OPT" "$1" \
-  --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int --enable-mutable-globals \
+  --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int --enable-mutable-globals --enable-reference-types --enable-multivalue --enable-bulk-memory-opt \
   --strip-debug --legalize-js-interface --remove-non-js-ops --flatten --i64-to-i32-lowering \
   -O2 --signext-lowering -o "$2"
