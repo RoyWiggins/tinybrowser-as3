@@ -1,0 +1,752 @@
+diff --git a/crates/net/src/fetch.rs b/crates/net/src/fetch.rs
+index ca200f5..a38bd61 100644
+--- a/crates/net/src/fetch.rs
++++ b/crates/net/src/fetch.rs
+@@ -219,7 +219,7 @@ impl SandboxFlags {
+     // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-scripts-browsing-context-flag
+     #[must_use]
+     pub fn scripts_disabled(self) -> bool {
+-        self.contains(SandboxFlag::Scripts)
++        SCRIPTING_OFF.load(std::sync::atomic::Ordering::Relaxed) || self.contains(SandboxFlag::Scripts)
+     }
+ 
+     // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-origin-browsing-context-flag
+@@ -953,3 +953,7 @@ mod body_wire_speed_tests {
+         );
+     }
+ }
++
++/// Embedder switch: when set, every document behaves as if sandboxed without
++/// `allow-scripts` (used by the Flash build, which ships with JS turned off).
++pub static SCRIPTING_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+diff --git a/crates/renderer/src/document/mod.rs b/crates/renderer/src/document/mod.rs
+index 238ea45..b2ce1e1 100644
+--- a/crates/renderer/src/document/mod.rs
++++ b/crates/renderer/src/document/mod.rs
+@@ -2009,7 +2009,11 @@ impl Document {
+         self.world.borrow().doc_mut().parser_active = true;
+         self.stream_guard = Some(self.load_delay.guard());
+         // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream — parser-inserted scripts need the realm before the first token.
+-        self.ensure_js_ok();
++        // An embedder that turned scripting off (the Flash build) never runs
++        // them, so the realm is not created up front.
++        if !scripting_off() {
++            self.ensure_js_ok();
++        }
+     }
+ 
+     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
+@@ -2157,7 +2161,7 @@ impl Document {
+ 
+     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
+     fn drive_streaming_parser(&mut self, document: u32) {
+-        if self.js.is_none() && !self.ensure_js_ok() {
++        if self.js.is_none() && !scripting_off() && !self.ensure_js_ok() {
+             return;
+         }
+         let outcome = self.drive_parser_in_turn(document, false);
+@@ -2269,6 +2273,7 @@ impl Document {
+         }
+     }
+ 
++    #[track_caller]
+     pub(crate) fn ensure_js_ok(&mut self) -> bool {
+         if self.ensure_js().is_err() {
+             self.record_event(RendererEvent::ScriptFailed);
+@@ -2298,6 +2303,7 @@ impl Document {
+         true
+     }
+ 
++    #[track_caller]
+     fn ensure_js(&mut self) -> Result<(), TabError> {
+         if self.js.is_none() {
+             self.js = Some(
+@@ -4540,3 +4546,9 @@ mod tests {
+         assert_eq!(meta_charset, "EUC-JP");
+     }
+ }
++
++/// Whether the embedder turned scripting off for every document (the Flash
++/// build). The JS realm is then never created for parsing alone.
++fn scripting_off() -> bool {
++    net::fetch::SCRIPTING_OFF.load(std::sync::atomic::Ordering::Relaxed)
++}
+diff --git a/crates/wasm/Cargo.toml b/crates/wasm/Cargo.toml
+index e844302..d99adc2 100644
+--- a/crates/wasm/Cargo.toml
++++ b/crates/wasm/Cargo.toml
+@@ -11,6 +11,9 @@ workspace = true
+ [lib]
+ crate-type = ["cdylib"]
+ 
++[features]
++flash = []
++
+ [dependencies]
+ base64 = "0.23"
+ bytes = "1"
+diff --git a/crates/wasm/src/flash.rs b/crates/wasm/src/flash.rs
+new file mode 100644
+index 0000000..da0829b
+--- /dev/null
++++ b/crates/wasm/src/flash.rs
+@@ -0,0 +1,579 @@
++//! Flat C-ABI surface for the Flash (AVM2/Ruffle) build.
++//!
++//! The Flash host cannot speak the component model, so this module exposes a
++//! handful of plain `extern "C"` functions that take and return only `i32`
++//! and `f64`, and imports two host functions for networking. Strings and
++//! byte buffers cross through linear memory: the host writes into memory it
++//! got from `tbf_alloc`, and reads answers from the result buffer
++//! (`tbf_result_ptr` / `tbf_result_len`).
++#![allow(
++    unsafe_code,
++    unsafe_op_in_unsafe_fn,
++    clippy::all,
++    clippy::pedantic,
++    clippy::restriction,
++    reason = "flat ABI for the Flash host"
++)]
++
++use std::cell::RefCell;
++
++use crate::bindings::exports::tinybrowser::browser::engine::{GuestTab, InputEvent, KeyEvent};
++use crate::bindings::tinybrowser::browser::types::{
++    FetchError, FetchRequest, FetchResponse, Header,
++};
++use crate::Tab;
++
++#[link(wasm_import_module = "tbhost")]
++unsafe extern "C" {
++    /// Starts one HTTP exchange. `meta` is UTF-8 text:
++    /// `id\nmethod\nurl\nname\tvalue\n...`. Returns 1 when accepted.
++    fn start_fetch(meta_ptr: *const u8, meta_len: usize, body_ptr: *const u8, body_len: usize) -> i32;
++    fn cancel_fetch(id: f64);
++    /// Debug log line.
++    fn log(ptr: *const u8, len: usize);
++}
++
++pub(crate) fn host_start_fetch(request: &FetchRequest) -> bool {
++    let mut meta = format!("{}\n{}\n{}\n", request.id, request.method, request.url);
++    for header in &request.headers {
++        meta.push_str(&header.name);
++        meta.push('\t');
++        meta.push_str(&header.value);
++        meta.push('\n');
++    }
++    let body: &[u8] = request.body.as_deref().unwrap_or(&[]);
++    FETCH_URLS.with(|m| m.borrow_mut().insert(request.id, request.url.clone()));
++    log_line(format!("fetch #{} {} {}", request.id, request.method, request.url));
++    unsafe { start_fetch(meta.as_ptr(), meta.len(), body.as_ptr(), body.len()) != 0 }
++}
++
++pub(crate) fn host_cancel_fetch(id: u64) {
++    unsafe { cancel_fetch(id as f64) }
++}
++
++pub fn host_log(text: &str) {
++    unsafe { log(text.as_ptr(), text.len()) }
++}
++
++thread_local! {
++    static FETCH_URLS: RefCell<std::collections::HashMap<u64, String>> = RefCell::new(std::collections::HashMap::new());
++    static SCHED: RefCell<Sched> = RefCell::new(Sched::default());
++    static FRAME_H: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
++    static FRAME: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
++    static TABS: RefCell<Vec<Option<Tab>>> = const { RefCell::new(Vec::new()) };
++    static RESULT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
++}
++
++fn set_result(bytes: Vec<u8>) -> i32 {
++    let len = bytes.len() as i32;
++    RESULT.with(|r| *r.borrow_mut() = bytes);
++    len
++}
++
++unsafe fn text(ptr: *const u8, len: usize) -> String {
++    if len == 0 {
++        return String::new();
++    }
++    String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned()
++}
++
++fn with_tab<R>(handle: i32, f: impl FnOnce(&Tab) -> R) -> Option<R> {
++    TABS.with(|tabs| {
++        let tabs = tabs.borrow();
++        tabs.get(handle as usize).and_then(|t| t.as_ref()).map(f)
++    })
++}
++
++fn status(result: Result<(), String>) -> i32 {
++    match result {
++        Ok(()) => 0,
++        Err(error) => {
++            set_result(error.into_bytes());
++            -1
++        }
++    }
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn tbf_alloc(len: usize) -> *mut u8 {
++    let mut v = Vec::<u8>::with_capacity(len.max(1));
++    let p = v.as_mut_ptr();
++    std::mem::forget(v);
++    p
++}
++
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn tbf_free(ptr: *mut u8, len: usize) {
++    drop(Vec::from_raw_parts(ptr, 0, len.max(1)));
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn tbf_result_ptr() -> *const u8 {
++    RESULT.with(|r| r.borrow().as_ptr())
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn tbf_result_len() -> i32 {
++    RESULT.with(|r| r.borrow().len() as i32)
++}
++
++/// Turns scripting off for every document (the Flash build has no JS).
++#[unsafe(no_mangle)]
++pub extern "C" fn tbf_init(scripting: i32) {
++    net::fetch::SCRIPTING_OFF.store(scripting == 0, std::sync::atomic::Ordering::Relaxed);
++}
++
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn tbf_register_font(ptr: *const u8, len: usize) -> i32 {
++    let data = std::slice::from_raw_parts(ptr, len).to_vec();
++    let count = crate::lock(crate::fonts()).register_fallback_font(data);
++    count as i32
++}
++
++/// Opens a tab showing `html` at `url`. Returns a handle, or -1 with the
++/// error in the result buffer.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn tbf_tab_new(url_ptr: *const u8, url_len: usize, html_ptr: *const u8, html_len: usize) -> i32 {
++    let url = text(url_ptr, url_len);
++    let html = text(html_ptr, html_len);
++    match <Tab as GuestTab>::new(url, html) {
++        Ok(tab) => TABS.with(|tabs| {
++            let mut tabs = tabs.borrow_mut();
++            tabs.push(Some(tab));
++            (tabs.len() - 1) as i32
++        }),
++        Err(error) => {
++            set_result(error.into_bytes());
++            -1
++        }
++    }
++}
++
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn tbf_goto(h: i32, ptr: *const u8, len: usize) -> i32 {
++    let url = text(ptr, len);
++    with_tab(h, |t| status(t.goto(url))).unwrap_or(-2)
++}
++
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn tbf_mount(h: i32, url_ptr: *const u8, url_len: usize, html_ptr: *const u8, html_len: usize) -> i32 {
++    let url = text(url_ptr, url_len);
++    let html = text(html_ptr, html_len);
++    with_tab(h, |t| status(t.mount(url, html))).unwrap_or(-2)
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn tbf_back(h: i32) -> i32 {
++    wake();
++    with_tab(h, |t| match t.back() {
++        Ok(b) => i32::from(b),
++        Err(e) => {
++            set_result(e.into_bytes());
++            -1
++        }
++    })
++    .unwrap_or(-2)
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn tbf_forward(h: i32) -> i32 {
++    wake();
++    with_tab(h, |t| match t.forward() {
++        Ok(b) => i32::from(b),
++        Err(e) => {
++            set_result(e.into_bytes());
++            -1
++        }
++    })
++    .unwrap_or(-2)
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn tbf_reload(h: i32) -> i32 {
++    wake();
++    with_tab(h, |t| status(t.reload())).unwrap_or(-2)
++}
++
++/// Runs one turn. Returns ms until the next timer, 0 for "step again now",
++/// or -1 when idle.
++#[unsafe(no_mangle)]
++pub extern "C" fn tbf_step(h: i32) -> f64 {
++    with_tab(h, |t| match t.step() {
++        Some(ms) => ms as f64,
++        None => -1.0,
++    })
++    .unwrap_or(-1.0)
++}
++
++/// Drains events as text lines into the result buffer; returns its length.
++#[unsafe(no_mangle)]
++pub extern "C" fn tbf_events(h: i32) -> i32 {
++    let out = with_tab(h, |t| match t.events() {
++        Ok(events) => {
++            let mut s = String::new();
++            for e in events {
++                s.push_str(&format!("{}\t{:?}\n", e.frame, e.event));
++            }
++            s
++        }
++        Err(e) => format!("error\t{e}\n"),
++    })
++    .unwrap_or_default();
++    set_result(out.into_bytes())
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn tbf_url(h: i32) -> i32 {
++    let out = with_tab(h, |t| t.url().unwrap_or_default()).unwrap_or_default();
++    set_result(out.into_bytes())
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn tbf_can_go(h: i32) -> i32 {
++    with_tab(h, |t| i32::from(t.can_go_back()) | (i32::from(t.can_go_forward()) << 1)).unwrap_or(0)
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn tbf_set_viewport(h: i32, w: i32, hh: i32) -> i32 {
++    with_tab(h, |t| status(t.set_viewport(w as u32, hh as u32))).unwrap_or(-2)
++}
++
++/// Renders the viewport into the result buffer as packed RGBA. Returns the
++/// byte length (width*height*4), or -1 with an error message.
++#[unsafe(no_mangle)]
++pub extern "C" fn tbf_render(h: i32, w: i32, hh: i32) -> i32 {
++    with_tab(h, |t| match t.render(w as u32, hh as u32) {
++        Ok(frame) => set_result(frame.rgba),
++        Err(e) => {
++            set_result(e.into_bytes());
++            -1
++        }
++    })
++    .unwrap_or(-2)
++}
++
++/// Pointer input in page coordinates. kind: 0 move, 1 down, 2 up.
++///
++/// Links are resolved natively (hit-testing `a[href]` boxes) so a click does
++/// not need the JavaScript engine, which the Flash build keeps switched off.
++#[unsafe(no_mangle)]
++pub extern "C" fn tbf_pointer(h: i32, kind: i32, x: f64, y: f64, _button: i32, _modifiers: i32) -> i32 {
++    if kind != 2 {
++        return 0;
++    }
++    let target = with_tab(h, |t| link_at(t, x, y)).flatten();
++    match target {
++        Some(url) => {
++            log_line(format!("link -> {url}"));
++            set_status(format!("Loading {url}"));
++            let r = with_tab(h, |t| status(t.goto(url))).unwrap_or(-2);
++            wake();
++            r
++        }
++        None => 0,
++    }
++}
++
++fn link_at(t: &Tab, x: f64, y: f64) -> Option<String> {
++    let links = t.query_selector_all(None, "a[href]".to_owned()).ok()?;
++    for link in links {
++        let Ok(Some(r)) = t.node_box(link.clone()) else { continue };
++        if x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height {
++            let href = t.node_attributes(link).ok()?.into_iter().find(|(k, _)| k.eq_ignore_ascii_case("href"))?.1;
++            let base = url::Url::parse(&t.url().ok()?).ok()?;
++            let mut target = base.join(href.trim()).ok()?;
++            if !matches!(target.scheme(), "http" | "https") {
++                return None;
++            }
++            let mut a = base.clone();
++            a.set_fragment(None);
++            target.set_fragment(None);
++            if a == target && href.trim_start().starts_with('#') {
++                return None;
++            }
++            return Some(target.to_string());
++        }
++    }
++    None
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn tbf_wheel(_h: i32, _x: f64, _y: f64, _dx: f64, _dy: f64) -> i32 {
++    0
++}
++
++/// Keyboard. kind: 0 down, 1 up, 2 insert text.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn tbf_key(h: i32, kind: i32, ptr: *const u8, len: usize, modifiers: i32) -> i32 {
++    let key = text(ptr, len);
++    let event = match kind {
++        2 => InputEvent::InsertText(key),
++        1 => InputEvent::KeyUp(KeyEvent { key, modifiers: modifiers as u8 }),
++        _ => InputEvent::KeyDown(KeyEvent { key, modifiers: modifiers as u8 }),
++    };
++    with_tab(h, |t| status(t.dispatch_input(event))).unwrap_or(-2)
++}
++
++/// Completes a fetch started by `start_fetch`.
++///
++/// `error` is -1 for success, otherwise a `fetch-error` index (0 dns,
++/// 1 connect, 2 tls, 3 timeout, 4 limit, 5 queue-full, 6 cancelled).
++/// `headers` is `name\tvalue\n` lines.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn tbf_complete_fetch(
++    id: f64,
++    error: i32,
++    status_code: i32,
++    headers_ptr: *const u8,
++    headers_len: usize,
++    body_ptr: *const u8,
++    body_len: usize,
++) -> i32 {
++    let id = id as u64;
++    let result = if error >= 0 {
++        Err(match error {
++            0 => FetchError::Dns,
++            1 => FetchError::Connect,
++            2 => FetchError::Tls,
++            3 => FetchError::Timeout,
++            4 => FetchError::Limit,
++            5 => FetchError::QueueFull,
++            _ => FetchError::Cancelled,
++        })
++    } else {
++        let headers: Vec<Header> = text(headers_ptr, headers_len)
++            .lines()
++            .filter_map(|line| {
++                let (name, value) = line.split_once('\t')?;
++                Some(Header { name: name.to_owned(), value: value.to_owned() })
++            })
++            .collect();
++        let mut headers: Vec<Header> = headers;
++        let body = if body_len == 0 { Vec::new() } else { std::slice::from_raw_parts(body_ptr, body_len).to_vec() };
++        if !headers.iter().any(|h| h.name.eq_ignore_ascii_case("content-type")) {
++            let url = FETCH_URLS.with(|m| m.borrow().get(&id).cloned()).unwrap_or_default();
++            headers.push(Header { name: "content-type".into(), value: sniff(&url, &body).into() });
++        }
++        log_line(format!("fetched #{id}: status {status_code}, {} bytes", body.len()));
++        Ok(FetchResponse { status: status_code as u16, http2: false, headers, body })
++    };
++    FETCH_URLS.with(|m| m.borrow_mut().remove(&id));
++    wake();
++    i32::from(<crate::Component as crate::bindings::exports::tinybrowser::browser::engine::Guest>::complete_fetch(id, result))
++}
++
++fn sniff(url: &str, body: &[u8]) -> &'static str {
++    let path = url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
++    let ext = path.rsplit('/').next().unwrap_or("").rsplit_once('.').map(|(_, e)| e.to_owned()).unwrap_or_default();
++    if body.starts_with(b"\x89PNG") { return "image/png"; }
++    if body.starts_with(b"GIF8") { return "image/gif"; }
++    if body.starts_with(&[0xFF, 0xD8]) { return "image/jpeg"; }
++    if body.len() > 12 && &body[0..4] == b"RIFF" && &body[8..12] == b"WEBP" { return "image/webp"; }
++    if body.starts_with(b"wOF2") { return "font/woff2"; }
++    if body.starts_with(b"wOFF") { return "font/woff"; }
++    match ext.as_str() {
++        "css" => "text/css; charset=utf-8",
++        "js" | "mjs" => "text/javascript",
++        "svg" => "image/svg+xml",
++        "json" => "application/json",
++        "txt" => "text/plain; charset=utf-8",
++        "ttf" => "font/ttf",
++        "otf" => "font/otf",
++        "ico" => "image/x-icon",
++        _ => "text/html; charset=utf-8",
++    }
++}
++
++#[derive(Default)]
++struct Sched {
++    next_at: f64,
++    dirty: bool,
++    last_render: f64,
++    rendered_once: bool,
++    status: String,
++    status_changed: bool,
++    url_changed: bool,
++    log: String,
++}
++
++fn log_line(line: String) {
++    SCHED.with(|s| {
++        let mut s = s.borrow_mut();
++        s.log.push_str(&line);
++        s.log.push('\n');
++    });
++}
++
++fn set_status(text: String) {
++    SCHED.with(|s| {
++        let mut s = s.borrow_mut();
++        s.status = text;
++        s.status_changed = true;
++    });
++}
++
++/// Makes the next tick step and repaint.
++fn wake() {
++    SCHED.with(|s| {
++        let mut s = s.borrow_mut();
++        s.next_at = 0.0;
++        s.dirty = true;
++    });
++}
++
++/// One frame of the host loop: maybe step the page, maybe repaint.
++///
++/// Returns flags: 1 a new frame is at `tbf_frame_ptr` (ARGB, little-endian
++/// words), 2 the status text changed, 4 the URL changed, 8 log lines wait in
++/// `tbf_take_log`.
++#[unsafe(no_mangle)]
++pub extern "C" fn tbf_tick(h: i32, now: f64, w: i32, hh: i32) -> i32 {
++    let mut flags = 0;
++    let due = SCHED.with(|s| now >= s.borrow().next_at);
++    let mut idle = SCHED.with(|s| s.borrow().next_at.is_infinite());
++    if due {
++        let t0 = std::time::Instant::now();
++        let next = tbf_step(h);
++        let step_ms = t0.elapsed().as_millis();
++        if step_ms > 50 {
++            log_line(format!("step took {step_ms} ms"));
++        }
++        let events = with_tab(h, |t| t.events().unwrap_or_default()).unwrap_or_default();
++        let mut any = !events.is_empty() || next == 0.0;
++        for e in events {
++            let line = format!("{:?}", e.event);
++            log_line(format!("event[{}] {}", e.frame, line));
++            if e.frame != 0 {
++                continue;
++            }
++            use crate::bindings::exports::tinybrowser::browser::engine::Event as E;
++            match e.event {
++                E::NavigationStarted(start) => set_status(format!("Loading {}", start.url)),
++                E::Navigated(url) => {
++                    set_status(format!("Parsing {url}"));
++                    SCHED.with(|s| s.borrow_mut().url_changed = true);
++                }
++                E::DomContentLoaded => set_status("Loading subresources...".into()),
++                E::Load => {
++                    set_status("Done".into());
++                    SCHED.with(|s| s.borrow_mut().url_changed = true);
++                }
++                E::NavigationFailed(err) => set_status(format!("Failed: {err}")),
++                _ => any = true,
++            }
++        }
++        SCHED.with(|s| {
++            let mut s = s.borrow_mut();
++            s.next_at = if next < 0.0 { f64::INFINITY } else { now + next };
++            if any {
++                s.dirty = true;
++            }
++        });
++        idle = next < 0.0;
++    }
++    let render = SCHED.with(|s| {
++        let s = s.borrow();
++        s.dirty && (idle || !s.rendered_once || now - s.last_render > 15000.0)
++    });
++    if render {
++        set_status_keep("Painting...");
++        let page_h = with_tab(h, |t| t.content_size(0).map(|c| c.height).unwrap_or(0.0)).unwrap_or(0.0);
++        let hh = (page_h.ceil() as i32).clamp(hh, MAX_PAGE_H);
++        FRAME_H.with(|f| f.set(hh));
++        let t0 = std::time::Instant::now();
++        let len = tbf_render(h, w, hh);
++        log_line(format!("paint {w}x{hh} took {} ms", t0.elapsed().as_millis()));
++        if len > 0 {
++            RESULT.with(|r| {
++                let r = r.borrow();
++                FRAME.with(|f| {
++                    let mut f = f.borrow_mut();
++                    f.clear();
++                    f.reserve(r.len());
++                    for px in r.chunks_exact(4) {
++                        // RGBA -> ARGB as a little-endian u32 = [b, g, r, a]
++                        f.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
++                    }
++                });
++            });
++            flags |= 1;
++        } else {
++            let err = RESULT.with(|r| String::from_utf8_lossy(&r.borrow()).into_owned());
++            log_line(format!("render failed: {err}"));
++        }
++        SCHED.with(|s| {
++            let mut s = s.borrow_mut();
++            s.dirty = false;
++            s.last_render = now;
++            s.rendered_once = true;
++        });
++        restore_status();
++    }
++    SCHED.with(|s| {
++        let mut s = s.borrow_mut();
++        if s.status_changed {
++            flags |= 2;
++        }
++        if s.url_changed {
++            flags |= 4;
++            s.url_changed = false;
++        }
++        if !s.log.is_empty() {
++            flags |= 8;
++        }
++    });
++    flags
++}
++
++fn set_status_keep(_text: &str) {}
++fn restore_status() {}
++
++/// Tallest page the Flash side keeps as one bitmap; it scrolls that bitmap
++/// itself, so scrolling never repaints.
++const MAX_PAGE_H: i32 = 2000;
++
++#[unsafe(no_mangle)]
++pub extern "C" fn tbf_frame_h() -> i32 {
++    FRAME_H.with(std::cell::Cell::get)
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn tbf_frame_ptr() -> *const u8 {
++    FRAME.with(|f| f.borrow().as_ptr())
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn tbf_status() -> i32 {
++    let s = SCHED.with(|s| {
++        let mut s = s.borrow_mut();
++        s.status_changed = false;
++        s.status.clone()
++    });
++    set_result(s.into_bytes())
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn tbf_take_log() -> i32 {
++    let s = SCHED.with(|s| std::mem::take(&mut s.borrow_mut().log));
++    set_result(s.trim_end().as_bytes().to_vec())
++}
++
++/// Navigates to what the user typed, adding https:// when no scheme is given.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn tbf_navigate(h: i32, ptr: *const u8, len: usize) -> i32 {
++    let typed = text(ptr, len);
++    let typed = typed.trim();
++    let url = if typed.starts_with("http://") || typed.starts_with("https://") {
++        typed.to_owned()
++    } else {
++        format!("https://{typed}")
++    };
++    set_status(format!("Loading {url}"));
++    let r = with_tab(h, |t| status(t.goto(url))).unwrap_or(-2);
++    if r != 0 {
++        let err = RESULT.with(|r| String::from_utf8_lossy(&r.borrow()).into_owned());
++        set_status(format!("Failed: {err}"));
++    }
++    wake();
++    r
++}
+diff --git a/crates/wasm/src/host_transport.rs b/crates/wasm/src/host_transport.rs
+index c5d61a1..0ff0f71 100644
+--- a/crates/wasm/src/host_transport.rs
++++ b/crates/wasm/src/host_transport.rs
+@@ -13,7 +13,6 @@ use net::{
+     buffered_body, isomorphic_decode, isomorphic_encode,
+ };
+ 
+-use crate::bindings::tinybrowser::browser::host;
+ use crate::bindings::tinybrowser::browser::types::{
+     FetchError, FetchRequest, FetchResponse, Header,
+ };
+@@ -104,7 +103,7 @@ impl HostTransport {
+             };
+             let exchange = Arc::new(Exchange::new());
+             lock(&self.exchanges).insert(id, Arc::clone(&exchange));
+-            if !host::start_fetch(&host_request) {
++            if !crate::host_start_fetch(&host_request) {
+                 let _removed = self.abandon(id);
+                 return Err(refused("the host refused the exchange"));
+             }
+@@ -217,7 +216,7 @@ impl Future for AnswerSlot<'_> {
+ impl Drop for AnswerSlot<'_> {
+     fn drop(&mut self) {
+         if !self.done && self.transport.abandon(self.id) {
+-            host::cancel_fetch(self.id);
++            crate::host_cancel_fetch(self.id);
+         }
+     }
+ }
+diff --git a/crates/wasm/src/lib.rs b/crates/wasm/src/lib.rs
+index 4e3dd16..b1e5909 100644
+--- a/crates/wasm/src/lib.rs
++++ b/crates/wasm/src/lib.rs
+@@ -3,6 +3,19 @@ mod driver;
+ mod host_transport;
+ mod input;
+ mod windows;
++#[cfg(feature = "flash")]
++pub mod flash;
++
++#[cfg(not(feature = "flash"))]
++fn host_start_fetch(request: &crate::bindings::tinybrowser::browser::types::FetchRequest) -> bool {
++    crate::bindings::tinybrowser::browser::host::start_fetch(request)
++}
++#[cfg(not(feature = "flash"))]
++fn host_cancel_fetch(id: u64) {
++    crate::bindings::tinybrowser::browser::host::cancel_fetch(id);
++}
++#[cfg(feature = "flash")]
++use flash::{host_cancel_fetch, host_start_fetch};
+ 
+ use std::cell::RefCell;
+ use std::collections::{HashMap, VecDeque};
+@@ -159,7 +172,7 @@ impl ContextState {
+     }
+ }
+ 
+-#[cfg(not(test))]
++#[cfg(all(not(test), not(feature = "flash")))]
+ fn host_prompt(
+     frame: renderer::FrameId,
+     kind: renderer::PromptKind,
+@@ -185,6 +198,16 @@ fn host_prompt(
+     }
+ }
+ 
++#[cfg(all(not(test), feature = "flash"))]
++fn host_prompt(
++    _frame: renderer::FrameId,
++    _kind: renderer::PromptKind,
++    _message: &str,
++    _default_value: Option<&str>,
++) -> renderer::PromptOutcome {
++    renderer::PromptOutcome::Dismissed
++}
++
+ fn default_context() -> &'static Arc<ContextState> {
+     static DEFAULT: OnceLock<Arc<ContextState>> = OnceLock::new();
+     DEFAULT.get_or_init(|| Arc::new(ContextState::new(net::ValidIdentity::default())))

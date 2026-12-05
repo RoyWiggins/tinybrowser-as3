@@ -1,0 +1,10 @@
+<!doctype html><html><head><meta charset="utf-8"><title>tinybrowser demo</title><link rel="stylesheet" href="style.css"></head><body>
+<div class="top"><h1>tinybrowser in Flash</h1><p>A Rust web engine, compiled to AVM2 bytecode, running in Ruffle</p></div>
+<nav><a href="index.html">Home</a><a href="layout.html">Layout</a><a href="text.html">Text</a><a href="how.html">How it works</a></nav>
+<main>
+<div class="card"><p>You're looking at HTML and CSS rendered by <b>tinybrowser</b>'s engine: html5ever parsing, Stylo styling, Taffy layout and tiny-skia painting. All of it was compiled from Rust to WebAssembly, then to Flash bytecode.</p></div>
+<div class="card"><p>Click the links above, or type a URL into the address bar. This demo's pages are served by a service worker under the fictional host <code>demo.tinybrowser.test</code>. Other sites only load if they send CORS headers. In Ruffle desktop, any site works.</p></div>
+<div class="card"><p>JavaScript is turned off. Each page takes a few seconds to load and paint.</p></div>
+</main>
+<p class="foot">Built from tinybrowser (MIT) with wasm2swf.</p>
+</body></html>

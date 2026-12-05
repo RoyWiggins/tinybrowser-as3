@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="560" height="90" viewBox="0 0 560 90">
+<g font-family="sans-serif" font-size="14" text-anchor="middle">
+<rect x="5" y="25" width="110" height="40" rx="8" fill="#e67e22"/><text x="60" y="50" fill="#fff">Rust</text>
+<rect x="150" y="25" width="110" height="40" rx="8" fill="#8e44ad"/><text x="205" y="50" fill="#fff">wasm32</text>
+<rect x="295" y="25" width="110" height="40" rx="8" fill="#2980b9"/><text x="350" y="50" fill="#fff">i32-only wasm</text>
+<rect x="440" y="25" width="110" height="40" rx="8" fill="#c0392b"/><text x="495" y="50" fill="#fff">SWF (AVM2)</text>
+<g stroke="#555" stroke-width="3"><line x1="117" y1="45" x2="146" y2="45"/><line x1="262" y1="45" x2="291" y2="45"/><line x1="407" y1="45" x2="436" y2="45"/></g>
+</g></svg>

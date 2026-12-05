@@ -1,0 +1,23 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Layout</title><link rel="stylesheet" href="style.css"><style>
+.row { display: flex; gap: 12px; margin: 12px 0; }
+.box { flex: 1; padding: 12px; border-radius: 6px; color: #fff; font-weight: bold; text-align: center; }
+.a { background: #c0392b; } .b { background: #27ae60; flex: 2; } .c { background: #2980b9; }
+.grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.grid div { background: #f1e3c6; border: 2px dashed #b9975b; padding: 10px; text-align: center; }
+.grad { height: 40px; border-radius: 20px; background: linear-gradient(to right, #ff7e5f, #feb47b, #86a8e7, #7f7fd5); }
+.shadow { box-shadow: 0 4px 10px rgba(0,0,0,0.3); }
+</style></head><body>
+<div class="top"><h1>Layout</h1><p>Flexbox, grid, gradients and shadows</p></div>
+<nav><a href="index.html">Home</a><a href="layout.html">Layout</a><a href="text.html">Text</a><a href="how.html">How it works</a></nav>
+<main>
+<div class="row"><div class="box a">flex: 1</div><div class="box b">flex: 2</div><div class="box c">flex: 1</div></div>
+<div class="grid"><div>1</div><div>2</div><div>3</div><div>4</div><div>5</div><div>6</div></div>
+<p>A linear gradient:</p><div class="grad"></div>
+<div class="card shadow"><p>This card has a box shadow and rounded corners.</p></div>
+<table border="1" cellpadding="6" style="border-collapse: collapse; margin-top: 10px;">
+<tr><th>Stage</th><th>Runs as</th></tr>
+<tr><td>Rust engine</td><td>WebAssembly (wasm32-wasip1)</td></tr>
+<tr><td>64-bit ints</td><td>lowered to 32-bit by Binaryen</td></tr>
+<tr><td>Bytecode</td><td>AVM2 via wasm2swf</td></tr>
+</table>
+</main></body></html>
