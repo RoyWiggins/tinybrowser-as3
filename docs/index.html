@@ -59,7 +59,7 @@
     if (!swOk) status("Service worker unavailable: the bundled demo pages will not load.");
     window.RufflePlayer = window.RufflePlayer || {};
     window.RufflePlayer.config = {
-      autoplay: "on", unmuteOverlay: "hidden", splashScreen: false, letterbox: "off",
+      autoplay: "on", unmuteOverlay: "hidden", splashScreen: true, letterbox: "off",
       contextMenu: "on", warnOnUnsupportedContent: false, showSwfDownload: true,
       // Booting the engine runs for seconds in one call; Flash's 15 s script
       // limit would stop it.
@@ -67,13 +67,15 @@
       logLevel: "warn",
     };
     await loadScript(RUFFLE);
-    const player = window.RufflePlayer.newest().createPlayer();
+    // Use the Ruffle this page loaded, not a browser extension's copy.
+    const ruffle = (window.RufflePlayer.sources && window.RufflePlayer.sources.local) || window.RufflePlayer.newest();
+    const player = ruffle.createPlayer();
     player.style.width = "800px";
     player.style.height = "600px";
     document.getElementById("stage").appendChild(player);
-    if (swOk) status("Booting the engine (a few seconds)...");
+    if (swOk) status("Downloading tinybrowser.swf (6 MB)...");
     await player.ruffle().load({ url: "tinybrowser.swf", parameters: { url: START } });
-    if (swOk) status("Running. Click links in the page, or type a URL and press Enter.");
+    if (swOk) status("Running. The engine needs a few seconds to boot; the player freezes while it works. Click links, or type a URL and press Enter.");
   })().catch((e) => status("Failed to start: " + e));
 </script>
 </body>

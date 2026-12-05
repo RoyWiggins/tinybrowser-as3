@@ -104,6 +104,9 @@ fn main() {
             fetch_handlers(&mut g);
             browser_ui(&mut g);
         }
+        if browser {
+            engine_start(&mut g);
+        }
         boot(&mut g, &m, browser);
     }
 
@@ -212,6 +215,50 @@ fn main() {
     let bytes = swf.write(compress);
     std::fs::write(out_path, &bytes).unwrap();
     eprintln!("swf: {} bytes -> {out_path}", bytes.len());
+}
+
+fn engine_start(g: &mut G) {
+    g.method("engine_start", 0, |g, a| {
+            g.recv(a);
+            g.i(a, 0);
+            let init = g.export("tbf_init");
+            g.callv(a, &init, 1);
+            // tab = tbf_tab_new(url, html)
+            g.s(a, "https://tinybrowser.invalid/");
+            g.write_str(a, 6, 7);
+            g.s(a, WELCOME);
+            g.write_str(a, 8, 9);
+            g.recv(a);
+            a.get_local(6);
+            a.get_local(7);
+            a.get_local(8);
+            a.get_local(9);
+            let tn = g.export("tbf_tab_new");
+            g.callp(a, &tn, 4);
+            g.set_slot(a, SLOT_TAB);
+            // ?url= flashvar
+            g.slot(a, SLOT_MAIN);
+            g.get(a, "loaderInfo");
+            g.get(a, "parameters");
+            g.get(a, "url");
+            a.set_local(10);
+            let nourl = a.new_label();
+            a.get_local(10);
+            a.branch(op::IFFALSE, nourl);
+            g.slot(a, SLOT_URLTF);
+            a.get_local(10);
+            g.set(a, "text");
+            a.get_local(10);
+            g.write_str(a, 6, 7);
+            g.recv(a);
+            g.slot(a, SLOT_TAB);
+            a.get_local(6);
+            a.get_local(7);
+            let nav = g.export("tbf_navigate");
+            g.callv(a, &nav, 3);
+            a.place(nourl, false);
+        a.op(op::RETURNVOID);
+    });
 }
 
 fn boot(g: &mut G, m: &Module, browser: bool) {
@@ -323,46 +370,14 @@ fn boot(g: &mut G, m: &Module, browser: bool) {
             }
         }
         if browser {
-            g.recv(a);
-            g.i(a, 0);
-            let init = g.export("tbf_init");
-            g.callv(a, &init, 1);
-            // tab = tbf_tab_new(url, html)
-            g.s(a, "https://tinybrowser.invalid/");
-            g.write_str(a, 6, 7);
-            g.s(a, WELCOME);
-            g.write_str(a, 8, 9);
-            g.recv(a);
-            a.get_local(6);
-            a.get_local(7);
-            a.get_local(8);
-            a.get_local(9);
-            let tn = g.export("tbf_tab_new");
-            g.callp(a, &tn, 4);
+            // Draw the UI first; h_frame starts the engine a few frames later
+            // so the player is not blank while it boots.
+            g.i(a, -1);
             g.set_slot(a, SLOT_TAB);
+            g.i(a, 0);
+            g.set_slot(a, SLOT_TEXT);
             g.recv(a);
             g.callv(a, "ui_setup", 0);
-            // ?url= flashvar
-            g.slot(a, SLOT_MAIN);
-            g.get(a, "loaderInfo");
-            g.get(a, "parameters");
-            g.get(a, "url");
-            a.set_local(10);
-            let nourl = a.new_label();
-            a.get_local(10);
-            a.branch(op::IFFALSE, nourl);
-            g.slot(a, SLOT_URLTF);
-            a.get_local(10);
-            g.set(a, "text");
-            a.get_local(10);
-            g.write_str(a, 6, 7);
-            g.recv(a);
-            g.slot(a, SLOT_TAB);
-            a.get_local(6);
-            a.get_local(7);
-            let nav = g.export("tbf_navigate");
-            g.callv(a, &nav, 3);
-            a.place(nourl, false);
         } else {
             g.s(a, "[wasm2swf] program finished");
             g.trace(a);

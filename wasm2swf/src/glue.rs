@@ -1071,6 +1071,24 @@ pub fn browser_ui(g: &mut G) {
     });
 
     g.method("h_frame", 1, |g, a| {
+        // Engine not started yet: let a few frames render the UI first.
+        let started = a.new_label();
+        g.slot(a, SLOT_TAB);
+        g.i(a, 0);
+        a.branch(op::IFGE, started);
+        g.slot(a, SLOT_TEXT);
+        g.i(a, 1);
+        a.op(op::ADD_I);
+        g.set_slot(a, SLOT_TEXT);
+        let wait = a.new_label();
+        g.slot(a, SLOT_TEXT);
+        g.i(a, 3);
+        a.branch(op::IFLT, wait);
+        g.recv(a);
+        g.callv(a, "engine_start", 0);
+        a.place(wait, false);
+        a.op(op::RETURNVOID);
+        a.place(started, false);
         // flags = tbf_tick(tab, getTimer(), w, h)
         g.recv(a);
         g.slot(a, SLOT_TAB);
