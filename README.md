@@ -123,3 +123,14 @@ The program's stdout goes to `trace()`.
 ## License
 
 MIT. tinybrowser is MIT-licensed by its authors; see their repository.
+
+## Embedding
+
+Another movie can load `tinybrowser.swf` and show it at 800x600:
+
+- Loaded without a stage (off the display list), it starts when it is added to one.
+- Set `content.fetchLoader` to a class with `URLLoader`'s interface (`dataFormat`,
+  `load`, `data`, and the `httpStatus`, `complete` and `ioError` events) to fetch its
+  pages another way. [Flash OS](https://github.com/RoyWiggins/flash_os) does this on
+  funkernel, where `localhost` is the Linux running in the same player.
+- `?url=` on the SWF's URL is the first page.

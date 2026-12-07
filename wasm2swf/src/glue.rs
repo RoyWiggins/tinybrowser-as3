@@ -879,8 +879,21 @@ fn start_fetch(g: &mut G, a: &mut Asm) {
     a.set_local(9);
     a.branch(op::JUMP, lp);
     a.place(done, false);
-    // loader
+    // loader: a parent movie may supply its own class (main.fetchLoader, URLLoader's
+    // interface: dataFormat, load, data and the same events), e.g. to reach a network
+    // Flash's own can't (Flash OS on funkernel: the guest Linux's)
+    let own = a.new_label();
+    let made = a.new_label();
+    g.slot(a, SLOT_MAIN);
+    g.get(a, "fetchLoader");
+    a.op(op::DUP);
+    a.branch(op::IFTRUE, own);
+    a.op(op::POP);
     g.new0(a, "flash.net", "URLLoader");
+    a.branch(op::JUMP, made);
+    a.place(own, false);
+    a.construct(0);
+    a.place(made, false);
     a.set_local(7);
     a.get_local(7);
     g.s(a, "binary");
@@ -1056,6 +1069,21 @@ pub fn browser_ui(g: &mut G) {
             g.set(a, "selectable");
         }
     };
+    g.method("ui_added", 1, |g, a| {
+        // once: the parent may add the movie to its display list again later
+        let first = a.new_label();
+        g.slot(a, SLOT_MAIN);
+        g.get(a, "tbStarted");
+        a.branch(op::IFFALSE, first);
+        a.op(op::RETURNVOID);
+        a.place(first, false);
+        g.slot(a, SLOT_MAIN);
+        a.op(op::PUSHTRUE);
+        g.set(a, "tbStarted");
+        g.recv(a);
+        g.callv(a, "ui_setup", 0);
+        a.op(op::RETURNVOID);
+    });
     g.method("ui_setup", 0, |g, a| {
         // r1 = main
         g.slot(a, SLOT_MAIN);

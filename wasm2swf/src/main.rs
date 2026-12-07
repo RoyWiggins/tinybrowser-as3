@@ -436,8 +436,20 @@ fn boot(g: &mut G, m: &Module, browser: bool, uk_pages: Option<i32>) {
             g.set_slot(a, SLOT_TAB);
             g.i(a, 0);
             g.set_slot(a, SLOT_TEXT);
+            // Loaded by another movie (no stage yet): start once it adds us to its display
+            // list, after it has had a chance to set main.fetchLoader
+            let now = a.new_label();
+            let end = a.new_label();
+            g.slot(a, SLOT_MAIN);
+            g.get(a, "stage");
+            a.branch(op::IFTRUE, now);
+            g.slot(a, SLOT_MAIN);
+            g.listen(a, "addedToStage", "ui_added");
+            a.branch(op::JUMP, end);
+            a.place(now, false);
             g.recv(a);
             g.callv(a, "ui_setup", 0);
+            a.place(end, false);
         } else {
             g.s(a, "[wasm2swf] program finished");
             g.trace(a);
