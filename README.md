@@ -124,6 +124,28 @@ The program's stdout goes to `trace()`.
 
 MIT. tinybrowser is MIT-licensed by its authors; see their repository.
 
+## Staying responsive
+
+Laying out and painting a page can take seconds under Ruffle. Done in one go, that
+freezes the player, and in a browser the whole tab. So the engine works in slices:
+
+- **Engine** (`flash.rs`, in the patch): every 64 memory allocations it looks at the
+  clock. Once 40 ms have passed it calls the host's `yield_now`, which suspends it.
+- **Asyncify** (Binaryen, a step in `build.sh`) makes that suspension possible. The glue
+  unwinds the engine's stack into a buffer there and returns to the player. On the next
+  frame it rewinds into the same point, and the work carries on.
+- **Input** that arrives while a render is suspended (clicks, keys, finished fetches,
+  navigation) is queued and handled when the render finishes. The URL bar and scrolling
+  are Flash's own, so they stay live.
+- **Copying** a finished page into the bitmap takes 200 rows per frame, so the page
+  appears top-down.
+
+What it costs: the SWF grows from 6.4 MB to 9.6 MB, and a page takes about twice as long
+to finish. With 31 KB of text, tables and lists, Ruffle desktop went from freezes of
+4.6–7 s per page to frames every 80–100 ms, with an occasional pause of 0.2–0.4 s inside
+layout or paint code that doesn't allocate. The first page after startup still pauses
+for up to a second or so, while Ruffle prepares the engine's code on first use.
+
 ## Embedding
 
 Another movie can load `tinybrowser.swf` and show it at 800x600:

@@ -35,12 +35,16 @@ rustup target add wasm32-wasip1 --toolchain "$TOOLCHAIN"
 (cd "$BUILD/tinybrowser" && WASI_SDK="$BUILD/wasi-sdk" RUSTFLAGS="-C target-cpu=mvp" \
   cargo "+$TOOLCHAIN" build -p tinybrowser-wasm --features flash --target wasm32-wasip1 --release)
 
-# 4. Lower 64-bit integers away (Binaryen).
+# 4. Asyncify (Binaryen), so a tick can stop when its time slice is up and carry
+#    on next frame (tbhost.yield_now; see flash.rs), then lower 64-bit integers away.
 if [ ! -x "$BUILD/node_modules/.bin/wasm-opt" ]; then
   (cd "$BUILD" && npm install --no-save binaryen@132)
 fi
+FEATURES="--enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int --enable-mutable-globals --enable-reference-types --enable-multivalue --enable-bulk-memory-opt"
+"$BUILD/node_modules/.bin/wasm-opt" "$BUILD/tinybrowser/target/wasm32-wasip1/release/tinybrowser_wasm.wasm" \
+  $FEATURES --asyncify --pass-arg=asyncify-imports@tbhost.yield_now -O2 -o "$BUILD/tinybrowser-async.wasm"
 WASM_OPT="$BUILD/node_modules/.bin/wasm-opt" "$HERE/tools/lower.sh" \
-  "$BUILD/tinybrowser/target/wasm32-wasip1/release/tinybrowser_wasm.wasm" "$BUILD/tinybrowser32.wasm"
+  "$BUILD/tinybrowser-async.wasm" "$BUILD/tinybrowser32.wasm"
 
 # 5. wasm -> SWF.
 cargo build --release --manifest-path "$HERE/wasm2swf/Cargo.toml"

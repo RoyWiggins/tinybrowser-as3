@@ -71,6 +71,10 @@ fn main() {
         (SLOT_SCROLL, "s_scroll"),
         (SLOT_FILLBUF, "s_fillbuf"),
         (SLOT_FILLVAL, "s_fillval"),
+        (SLOT_ABUF, "s_abuf"),
+        (SLOT_SUSP, "s_susp"),
+        (SLOT_COPY_Y, "s_copy_y"),
+        (SLOT_COPY_PTR, "s_copy_ptr"),
     ];
     for (id, name) in slot_names {
         let n = abc.pool.pub_name(name);
@@ -97,7 +101,7 @@ fn main() {
                 _ => None,
             })
             .collect();
-        let max = used.iter().copied().max().unwrap_or(0).max(glue_uk::S_SWITCHES).max(SLOT_FILLVAL);
+        let max = used.iter().copied().max().unwrap_or(0).max(glue_uk::S_SWITCHES).max(SLOT_COPY_PTR);
         for id in 1..=max {
             if !used.contains(&id) {
                 let n = abc.pool.pub_name(&format!("pad{id}"));
@@ -275,6 +279,22 @@ fn engine_start(g: &mut G) {
             g.i(a, 0);
             let init = g.export("tbf_init");
             g.callv(a, &init, 1);
+            g.s(a, "[boot] engine initialised");
+            g.trace(a);
+            // the Asyncify buffer for time-sliced ticks (when the engine has one)
+            if g.exports.contains_key("asyncify_start_unwind") {
+                g.recv(a);
+                g.i(a, ABUF_SIZE);
+                let al = g.export("tbf_alloc");
+                g.callp(a, &al, 1);
+                g.set_slot(a, SLOT_ABUF);
+                g.s(a, "[boot] slicing buffer ready");
+                g.trace(a);
+            }
+            g.i(a, 0);
+            g.set_slot(a, SLOT_SUSP);
+            g.i(a, -1);
+            g.set_slot(a, SLOT_COPY_Y);
             // tab = tbf_tab_new(url, html)
             g.s(a, "https://tinybrowser.invalid/");
             g.write_str(a, 6, 7);

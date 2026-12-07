@@ -1,5 +1,5 @@
 diff --git a/crates/net/src/fetch.rs b/crates/net/src/fetch.rs
-index ca200f5..a38bd61 100644
+index ca200f50..a38bd619 100644
 --- a/crates/net/src/fetch.rs
 +++ b/crates/net/src/fetch.rs
 @@ -219,7 +219,7 @@ impl SandboxFlags {
@@ -20,7 +20,7 @@ index ca200f5..a38bd61 100644
 +/// `allow-scripts` (used by the Flash build, which ships with JS turned off).
 +pub static SCRIPTING_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 diff --git a/crates/renderer/src/document/mod.rs b/crates/renderer/src/document/mod.rs
-index 238ea45..b2ce1e1 100644
+index 238ea452..b2ce1e15 100644
 --- a/crates/renderer/src/document/mod.rs
 +++ b/crates/renderer/src/document/mod.rs
 @@ -2009,7 +2009,11 @@ impl Document {
@@ -71,8 +71,53 @@ index 238ea45..b2ce1e1 100644
 +fn scripting_off() -> bool {
 +    net::fetch::SCRIPTING_OFF.load(std::sync::atomic::Ordering::Relaxed)
 +}
+diff --git a/crates/renderer/src/lib.rs b/crates/renderer/src/lib.rs
+index 72a183db..263a955b 100644
+--- a/crates/renderer/src/lib.rs
++++ b/crates/renderer/src/lib.rs
+@@ -25,6 +25,18 @@ pub use embedded::EmbeddedRenderer;
+ pub use engine::{DEFAULT_VIEWPORT, Engine, EngineGroup, decode_data_url, decode_data_url_bounded};
+ pub use render::RgbaImage;
+ 
++/// Called now and then from long loops that don't allocate, so a host that
++/// time-slices the engine (the Flash build: tinybrowser-wasm's flash.rs) can
++/// take its turn there too.
++pub static LONG_LOOP_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
++
++#[inline]
++pub(crate) fn long_loop_tick() {
++    if let Some(hook) = LONG_LOOP_HOOK.get() {
++        hook();
++    }
++}
++
+ static BUILTIN_FALLBACK_FONT: &[u8] = include_bytes!("../assets/fallback-sans.woff2");
+ 
+ const FALLBACK_GENERICS: [parley::fontique::GenericFamily; 4] = [
+diff --git a/crates/renderer/src/render/blitz.rs b/crates/renderer/src/render/blitz.rs
+index 6ca5750d..569ec759 100644
+--- a/crates/renderer/src/render/blitz.rs
++++ b/crates/renderer/src/render/blitz.rs
+@@ -446,12 +446,16 @@ fn convert(
+ ) -> RgbaImage {
+     let pixels = pixmap.data();
+     let mut data = vec![0u8; pixels.len()];
+-    for (destination, pixel) in data
++    for (i, (destination, pixel)) in data
+         .as_chunks_mut::<4>()
+         .0
+         .iter_mut()
+         .zip(pixels.as_chunks::<4>().0)
++        .enumerate()
+     {
++        if i & 0x3FF == 0x3FF {
++            crate::long_loop_tick();
++        }
+         let [red, green, blue, alpha] = *pixel;
+         let rgba = if omit_background {
+             unpremultiply(red, green, blue, alpha)
 diff --git a/crates/wasm/Cargo.toml b/crates/wasm/Cargo.toml
-index e844302..d99adc2 100644
+index e8443029..d99adc2d 100644
 --- a/crates/wasm/Cargo.toml
 +++ b/crates/wasm/Cargo.toml
 @@ -11,6 +11,9 @@ workspace = true
@@ -87,10 +132,10 @@ index e844302..d99adc2 100644
  bytes = "1"
 diff --git a/crates/wasm/src/flash.rs b/crates/wasm/src/flash.rs
 new file mode 100644
-index 0000000..ddb46af
+index 00000000..558d02e7
 --- /dev/null
 +++ b/crates/wasm/src/flash.rs
-@@ -0,0 +1,592 @@
+@@ -0,0 +1,804 @@
 +//! Flat C-ABI surface for the Flash (AVM2/Ruffle) build.
 +//!
 +//! The Flash host cannot speak the component model, so this module exposes a
@@ -147,6 +192,139 @@ index 0000000..ddb46af
 +pub fn host_log(text: &str) {
 +    unsafe { log(text.as_ptr(), text.len()) }
 +}
++
++// ---------------------------------------------------------------- time slicing
++//
++// A page can take seconds to step and paint, and the Flash player (and in a
++// browser, the whole tab) stands still while it does. So `tbf_tick` works in
++// slices: every few hundred allocations the engine looks at the clock, and after
++// SLICE_MS it calls the host's `yield_now`. The module is Asyncify'd (build.sh):
++// the host unwinds the stack there, returns to the player, and on its next frame
++// rewinds into the same point, so the tick carries on where it stopped.
++//
++// While a tick is suspended its frames hold borrows of the engine's state, so
++// the other entry points (input, finished fetches, navigation) don't run then:
++// they queue themselves, and the next fresh tick runs the queue first.
++
++#[link(wasm_import_module = "tbhost")]
++unsafe extern "C" {
++    /// Asyncify: unwind to the host now; it resumes the tick next frame.
++    fn yield_now();
++}
++
++const SLICE_MS: f64 = 40.0;
++/// Allocations between looks at the clock.
++const CHECK_EVERY: u32 = 64;
++
++static mut YIELD_OK: bool = false;
++static mut IN_TICK: bool = false;
++static mut CHECKS: u32 = 0;
++static mut SLICE_START: f64 = 0.0;
++/// Diagnostics: when the clock was last looked at, and what the tick was doing.
++static mut LAST_LOOK: f64 = 0.0;
++static mut PHASE: &str = "";
++const LONG_MS: f64 = 150.0;
++
++fn phase(p: &'static str) {
++    unsafe {
++        PHASE = p;
++    }
++}
++
++thread_local! {
++    static PENDING: RefCell<Vec<Box<dyn FnOnce()>>> = const { RefCell::new(Vec::new()) };
++}
++
++fn clock_ms() -> f64 {
++    let mut t: u64 = 0;
++    // monotonic clock, in nanoseconds (the host's getTimer underneath)
++    unsafe { wasi_clock(1, 1000, &mut t) };
++    t as f64 / 1e6
++}
++
++#[link(wasm_import_module = "wasi_snapshot_preview1")]
++unsafe extern "C" {
++    #[link_name = "clock_time_get"]
++    fn wasi_clock(id: u32, precision: u64, time: *mut u64) -> u16;
++}
++
++/// Yields to the host if this slice has used its time (only inside a tick).
++#[inline]
++pub fn slice_check(force_look: bool) {
++    unsafe {
++        if !YIELD_OK {
++            return;
++        }
++        if !force_look {
++            CHECKS = CHECKS.wrapping_add(1);
++            if CHECKS % CHECK_EVERY != 0 {
++                return;
++            }
++        }
++        let now = clock_ms();
++        if now - LAST_LOOK > LONG_MS && LAST_LOOK > 0.0 {
++            let ph = core::ptr::addr_of!(PHASE).read();
++            log_line(format!("slice: {:.0} ms without a look at the clock ({ph})", now - LAST_LOOK));
++        }
++        LAST_LOOK = now;
++        if now - SLICE_START < SLICE_MS {
++            return;
++        }
++        YIELD_OK = false;
++        yield_now(); // unwinds here; the next frame rewinds to just after this call
++        YIELD_OK = true;
++        SLICE_START = clock_ms();
++        LAST_LOOK = SLICE_START;
++    }
++}
++
++/// Queues `f` for the next tick when it can't run now: while a tick is
++/// suspended (its frames hold the engine's state), or behind calls already
++/// queued (to keep their order: a navigation waits for its tab). Inside the
++/// tick's own run (YIELD_OK), things run at once. True when queued.
++fn defer(f: impl FnOnce() + 'static) -> bool {
++    let queue = unsafe {
++        if IN_TICK { !YIELD_OK } else { PENDING.with(|p| !p.borrow().is_empty()) }
++    };
++    if queue {
++        PENDING.with(|p| p.borrow_mut().push(Box::new(f)));
++    }
++    queue
++}
++
++/// What `defer` would decide, for callers that copy their arguments first.
++fn must_defer() -> bool {
++    unsafe {
++        if IN_TICK { !YIELD_OK } else { PENDING.with(|p| !p.borrow().is_empty()) }
++    }
++}
++
++struct SlicingAlloc;
++
++unsafe impl std::alloc::GlobalAlloc for SlicingAlloc {
++    #[inline]
++    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
++        slice_check(false);
++        std::alloc::System.alloc(layout)
++    }
++    #[inline]
++    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
++        slice_check(false);
++        std::alloc::System.alloc_zeroed(layout)
++    }
++    #[inline]
++    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
++        std::alloc::System.dealloc(ptr, layout)
++    }
++    #[inline]
++    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
++        slice_check(false);
++        std::alloc::System.realloc(ptr, layout, new_size)
++    }
++}
++
++#[global_allocator]
++static ALLOC: SlicingAlloc = SlicingAlloc;
 +
 +thread_local! {
 +    static FETCH_URLS: RefCell<std::collections::HashMap<u64, String>> = RefCell::new(std::collections::HashMap::new());
@@ -213,6 +391,7 @@ index 0000000..ddb46af
 +/// Turns scripting off for every document (the Flash build has no JS).
 +#[unsafe(no_mangle)]
 +pub extern "C" fn tbf_init(scripting: i32) {
++    let _ = renderer::LONG_LOOP_HOOK.set(|| slice_check(true));
 +    net::fetch::SCRIPTING_OFF.store(scripting == 0, std::sync::atomic::Ordering::Relaxed);
 +}
 +
@@ -229,21 +408,30 @@ index 0000000..ddb46af
 +pub unsafe extern "C" fn tbf_tab_new(url_ptr: *const u8, url_len: usize, html_ptr: *const u8, html_len: usize) -> i32 {
 +    let url = text(url_ptr, url_len);
 +    let html = text(html_ptr, html_len);
-+    match <Tab as GuestTab>::new(url, html) {
-+        Ok(tab) => TABS.with(|tabs| {
-+            let mut tabs = tabs.borrow_mut();
-+            tabs.push(Some(tab));
-+            (tabs.len() - 1) as i32
-+        }),
-+        Err(error) => {
-+            set_result(error.into_bytes());
-+            -1
++    // The handle now; the tab itself in the next tick, where its work is sliced.
++    // Calls for it until then queue behind its creation.
++    let h = TABS.with(|tabs| {
++        let mut tabs = tabs.borrow_mut();
++        tabs.push(None);
++        (tabs.len() - 1) as i32
++    });
++    PENDING.with(|p| p.borrow_mut().push(Box::new(move || {
++        match <Tab as GuestTab>::new(url, html) {
++            Ok(tab) => TABS.with(|tabs| tabs.borrow_mut()[h as usize] = Some(tab)),
++            Err(error) => log_line(format!("tab {h}: {error}")),
 +        }
-+    }
++        wake();
++    })));
++    h
 +}
 +
 +#[unsafe(no_mangle)]
 +pub unsafe extern "C" fn tbf_goto(h: i32, ptr: *const u8, len: usize) -> i32 {
++    if must_defer() {
++        let v = std::slice::from_raw_parts(ptr, len).to_vec();
++        defer(move || { tbf_goto(h, v.as_ptr(), v.len()); });
++        return 0;
++    }
 +    let url = text(ptr, len);
 +    with_tab(h, |t| status(t.goto(url))).unwrap_or(-2)
 +}
@@ -257,6 +445,9 @@ index 0000000..ddb46af
 +
 +#[unsafe(no_mangle)]
 +pub extern "C" fn tbf_back(h: i32) -> i32 {
++    if defer(move || { tbf_back(h); }) {
++        return 0;
++    }
 +    wake();
 +    with_tab(h, |t| match t.back() {
 +        Ok(b) => i32::from(b),
@@ -270,6 +461,9 @@ index 0000000..ddb46af
 +
 +#[unsafe(no_mangle)]
 +pub extern "C" fn tbf_forward(h: i32) -> i32 {
++    if defer(move || { tbf_forward(h); }) {
++        return 0;
++    }
 +    wake();
 +    with_tab(h, |t| match t.forward() {
 +        Ok(b) => i32::from(b),
@@ -283,6 +477,9 @@ index 0000000..ddb46af
 +
 +#[unsafe(no_mangle)]
 +pub extern "C" fn tbf_reload(h: i32) -> i32 {
++    if defer(move || { tbf_reload(h); }) {
++        return 0;
++    }
 +    wake();
 +    with_tab(h, |t| status(t.reload())).unwrap_or(-2)
 +}
@@ -335,6 +532,9 @@ index 0000000..ddb46af
 +
 +#[unsafe(no_mangle)]
 +pub extern "C" fn tbf_set_viewport(h: i32, w: i32, hh: i32) -> i32 {
++    if defer(move || { tbf_set_viewport(h, w, hh); }) {
++        return 0;
++    }
 +    with_tab(h, |t| status(t.set_viewport(w as u32, hh as u32))).unwrap_or(-2)
 +}
 +
@@ -358,6 +558,9 @@ index 0000000..ddb46af
 +/// not need the JavaScript engine, which the Flash build keeps switched off.
 +#[unsafe(no_mangle)]
 +pub extern "C" fn tbf_pointer(h: i32, kind: i32, x: f64, y: f64, _button: i32, _modifiers: i32) -> i32 {
++    if defer(move || { tbf_pointer(h, kind, x, y, _button, _modifiers); }) {
++        return 0;
++    }
 +    if kind != 2 {
 +        return 0;
 +    }
@@ -405,6 +608,11 @@ index 0000000..ddb46af
 +/// Keyboard. kind: 0 down, 1 up, 2 insert text.
 +#[unsafe(no_mangle)]
 +pub unsafe extern "C" fn tbf_key(h: i32, kind: i32, ptr: *const u8, len: usize, modifiers: i32) -> i32 {
++    if must_defer() {
++        let v = std::slice::from_raw_parts(ptr, len).to_vec();
++        defer(move || { tbf_key(h, kind, v.as_ptr(), v.len(), modifiers); });
++        return 0;
++    }
 +    let key = text(ptr, len);
 +    let event = match kind {
 +        2 => InputEvent::InsertText(key),
@@ -429,6 +637,12 @@ index 0000000..ddb46af
 +    body_ptr: *const u8,
 +    body_len: usize,
 +) -> i32 {
++    if must_defer() {
++        let hv = std::slice::from_raw_parts(headers_ptr, headers_len).to_vec();
++        let bv = if body_len == 0 { Vec::new() } else { std::slice::from_raw_parts(body_ptr, body_len).to_vec() };
++        defer(move || { tbf_complete_fetch(id, error, status_code, hv.as_ptr(), hv.len(), bv.as_ptr(), bv.len()); });
++        return 0;
++    }
 +    let id = id as u64;
 +    let result = if error >= 0 {
 +        Err(match error {
@@ -528,11 +742,43 @@ index 0000000..ddb46af
 +/// `tbf_take_log`.
 +#[unsafe(no_mangle)]
 +pub extern "C" fn tbf_tick(h: i32, now: f64, w: i32, hh: i32) -> i32 {
++    unsafe {
++        if !IN_TICK {
++            // a fresh tick (not one the host is resuming): what came in meanwhile
++            // first, sliced like the rest
++            IN_TICK = true;
++            YIELD_OK = true;
++            CHECKS = 0;
++            SLICE_START = clock_ms();
++            LAST_LOOK = SLICE_START;
++            phase("queued calls");
++            loop {
++                let next = PENDING.with(|p| {
++                    let mut p = p.borrow_mut();
++                    if p.is_empty() { None } else { Some(p.remove(0)) }
++                });
++                match next {
++                    Some(f) => f(),
++                    None => break,
++                }
++            }
++        }
++    }
++    let flags = tick(h, now, w, hh);
++    unsafe {
++        IN_TICK = false;
++        YIELD_OK = false;
++    }
++    flags
++}
++
++fn tick(h: i32, now: f64, w: i32, hh: i32) -> i32 {
 +    let mut flags = 0;
 +    let due = SCHED.with(|s| now >= s.borrow().next_at);
 +    let mut idle = SCHED.with(|s| s.borrow().next_at.is_infinite());
 +    if due {
 +        let t0 = std::time::Instant::now();
++        phase("step");
 +        let next = tbf_step(h);
 +        let step_ms = t0.elapsed().as_millis();
 +        if step_ms > 50 {
@@ -581,7 +827,9 @@ index 0000000..ddb46af
 +        let hh = (page_h.ceil() as i32).clamp(hh, MAX_PAGE_H);
 +        FRAME_H.with(|f| f.set(hh));
 +        let t0 = std::time::Instant::now();
++        phase("render");
 +        let len = tbf_render(h, w, hh);
++        phase("pixels");
 +        log_line(format!("paint {w}x{hh} took {} ms", t0.elapsed().as_millis()));
 +        if len > 0 {
 +            // RGBA -> ARGB as little-endian words ([b, g, r, a]): swap bytes
@@ -591,9 +839,12 @@ index 0000000..ddb46af
 +            // SAFETY: any bit pattern is a valid u32.
 +            let (head, words, tail) = unsafe { frame.align_to_mut::<u32>() };
 +            if head.is_empty() && tail.is_empty() {
-+                for w in words.iter_mut() {
++                for (i, w) in words.iter_mut().enumerate() {
 +                    let v = *w;
 +                    *w = (v & 0xFF00_FF00) | ((v >> 16) & 0xFF) | ((v & 0xFF) << 16);
++                    if i & 0x3FF == 0x3FF {
++                        slice_check(true);
++                    }
 +                }
 +            } else {
 +                // Unaligned buffer (never seen in practice): slow path.
@@ -667,6 +918,12 @@ index 0000000..ddb46af
 +/// Navigates to what the user typed, adding https:// when no scheme is given.
 +#[unsafe(no_mangle)]
 +pub unsafe extern "C" fn tbf_navigate(h: i32, ptr: *const u8, len: usize) -> i32 {
++    if must_defer() {
++        let v = std::slice::from_raw_parts(ptr, len).to_vec();
++        defer(move || { tbf_navigate(h, v.as_ptr(), v.len()); });
++        set_status("Loading (after this paint)...".into());
++        return 0;
++    }
 +    let typed = text(ptr, len);
 +    let typed = typed.trim();
 +    let url = if typed.starts_with("http://") || typed.starts_with("https://") {
@@ -684,7 +941,7 @@ index 0000000..ddb46af
 +    r
 +}
 diff --git a/crates/wasm/src/host_transport.rs b/crates/wasm/src/host_transport.rs
-index c5d61a1..0ff0f71 100644
+index c5d61a14..0ff0f714 100644
 --- a/crates/wasm/src/host_transport.rs
 +++ b/crates/wasm/src/host_transport.rs
 @@ -13,7 +13,6 @@ use net::{
@@ -714,7 +971,7 @@ index c5d61a1..0ff0f71 100644
      }
  }
 diff --git a/crates/wasm/src/lib.rs b/crates/wasm/src/lib.rs
-index 4e3dd16..b1e5909 100644
+index 4e3dd16a..b1e59097 100644
 --- a/crates/wasm/src/lib.rs
 +++ b/crates/wasm/src/lib.rs
 @@ -3,6 +3,19 @@ mod driver;

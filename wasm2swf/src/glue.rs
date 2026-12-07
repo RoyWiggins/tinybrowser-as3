@@ -21,6 +21,17 @@ pub const SLOT_SCROLL: u32 = 15;
 /// memory.fill template (a 64 KiB ByteArray) and the byte it holds.
 pub const SLOT_FILLBUF: u32 = 230;
 pub const SLOT_FILLVAL: u32 = 231;
+/// Time slicing (the engine is Asyncify'd): its Asyncify buffer, and 1 while a
+/// tick is suspended (the next frame rewinds into it).
+pub const SLOT_ABUF: u32 = 232;
+pub const SLOT_SUSP: u32 = 233;
+pub const ABUF_SIZE: i32 = 4 << 20;
+/// A finished frame goes into the BitmapData a band of rows per frame (one
+/// setPixels of a whole 800x2000 page stalls the player for most of a second):
+/// the next row to copy (-1: none) and the frame's address.
+pub const SLOT_COPY_Y: u32 = 234;
+pub const SLOT_COPY_PTR: u32 = 235;
+pub const COPY_ROWS: i32 = 200;
 
 pub const STAGE_W: i32 = 800;
 pub const STAGE_H: i32 = 600;
@@ -773,6 +784,7 @@ pub fn import_shim(g: &mut G, index: u32, module: &str, name: &str, params: u32,
             }
             ("tbhost", "start_fetch") => start_fetch(g, a),
             ("tbhost", "cancel_fetch") => a.op(op::RETURNVOID),
+            ("tbhost", "yield_now") => yield_now(g, a),
             (m, n) if m.starts_with("[export]") && n.starts_with("[resource-new]") => {
                 a.get_local(1);
                 a.op(op::RETURNVALUE);
@@ -787,6 +799,46 @@ pub fn import_shim(g: &mut G, index: u32, module: &str, name: &str, params: u32,
 }
 
 /// tbhost.start_fetch(meta_ptr, meta_len, body_ptr, body_len) -> i32
+/// The engine's slice is up: unwind to h_frame (Asyncify), or, when h_frame is
+/// rewinding into the tick, this is where it stopped: carry on.
+fn yield_now(g: &mut G, a: &mut Asm) {
+    if !g.exports.contains_key("asyncify_start_unwind") {
+        a.op(op::RETURNVOID); // not Asyncify'd: no slicing, ticks run to the end
+        return;
+    }
+    let unwind = a.new_label();
+    g.recv(a);
+    let st = g.export("asyncify_get_state");
+    g.callp(a, &st, 0);
+    g.i(a, 2);
+    a.branch(op::IFNE, unwind);
+    g.recv(a);
+    let sr = g.export("asyncify_stop_rewind");
+    g.callv(a, &sr, 0);
+    a.op(op::RETURNVOID);
+    a.place(unwind, false);
+    // arm the buffer: [current = buf + 8, end = buf + size]
+    g.slot(a, SLOT_ABUF);
+    a.set_local(5);
+    a.get_local(5);
+    g.i(a, 8);
+    a.op(op::ADD_I);
+    a.get_local(5);
+    a.op(op::SI32);
+    a.get_local(5);
+    g.i(a, ABUF_SIZE);
+    a.op(op::ADD_I);
+    a.get_local(5);
+    g.i(a, 4);
+    a.op(op::ADD_I);
+    a.op(op::SI32);
+    g.recv(a);
+    a.get_local(5);
+    let su = g.export("asyncify_start_unwind");
+    g.callv(a, &su, 1);
+    a.op(op::RETURNVOID);
+}
+
 fn start_fetch(g: &mut G, a: &mut Asm) {
     // r5 = lines, r6 = request, r7 = loader, r8 = record, r9 = i, r10 = line, r11 = tab, r12 = name
     g.read_str(a, 1, 2);
@@ -1206,6 +1258,27 @@ pub fn browser_ui(g: &mut G) {
         a.place(wait, false);
         a.op(op::RETURNVOID);
         a.place(started, false);
+        // a frame still going into the bitmap: one band this frame, no tick
+        let nocopy = a.new_label();
+        g.slot(a, SLOT_COPY_Y);
+        g.i(a, 0);
+        a.branch(op::IFLT, nocopy);
+        g.recv(a);
+        g.callv(a, "copy_band", 0);
+        a.op(op::RETURNVOID);
+        a.place(nocopy, false);
+        let sliced = g.exports.contains_key("asyncify_start_unwind");
+        // a tick that yielded last frame: rewind into it
+        if sliced {
+            let fresh = a.new_label();
+            g.slot(a, SLOT_SUSP);
+            a.branch(op::IFFALSE, fresh);
+            g.recv(a);
+            g.slot(a, SLOT_ABUF);
+            let rw = g.export("asyncify_start_rewind");
+            g.callv(a, &rw, 1);
+            a.place(fresh, false);
+        }
         // flags = tbf_tick(tab, getTimer(), w, h)
         g.recv(a);
         g.slot(a, SLOT_TAB);
@@ -1217,6 +1290,24 @@ pub fn browser_ui(g: &mut G) {
         let tick = g.export("tbf_tick");
         g.callp(a, &tick, 4);
         a.set_local(2);
+        // it yielded (its slice is up): stop unwinding, resume next frame
+        if sliced {
+        let done = a.new_label();
+        g.recv(a);
+        let st = g.export("asyncify_get_state");
+        g.callp(a, &st, 0);
+        g.i(a, 1);
+        a.branch(op::IFNE, done);
+        g.recv(a);
+        let su = g.export("asyncify_stop_unwind");
+        g.callv(a, &su, 0);
+        g.i(a, 1);
+        g.set_slot(a, SLOT_SUSP);
+        a.op(op::RETURNVOID);
+        a.place(done, false);
+        g.i(a, 0);
+        g.set_slot(a, SLOT_SUSP);
+        }
         let nf = a.new_label();
         a.get_local(2);
         g.i(a, 1);
@@ -1251,15 +1342,13 @@ pub fn browser_ui(g: &mut G) {
         a.place(same, false);
         g.recv(a);
         g.callv(a, "apply_scroll", 0);
-        g.mem(a);
+        // copy it from the next frame on, a band at a time (copy_band)
         g.recv(a);
         let fp = g.export("tbf_frame_ptr");
         g.callp(a, &fp, 0);
-        g.set(a, "position");
-        g.slot(a, SLOT_BD);
-        g.slot(a, SLOT_RECT);
-        g.mem(a);
-        g.callv(a, "setPixels", 2);
+        g.set_slot(a, SLOT_COPY_PTR);
+        g.i(a, 0);
+        g.set_slot(a, SLOT_COPY_Y);
         a.place(nf, false);
         let ns = a.new_label();
         a.get_local(2);
@@ -1380,6 +1469,55 @@ pub fn browser_ui(g: &mut G) {
         a.op(op::RETURNVOID);
     });
     // Clamps the scroll offset to the page bitmap and applies it.
+    g.method("copy_band", 0, |g, a| {
+        // rows = min(COPY_ROWS, bd.height - y)
+        g.slot(a, SLOT_BD);
+        g.get(a, "height");
+        a.op(op::CONVERT_I);
+        g.slot(a, SLOT_COPY_Y);
+        a.op(op::SUBTRACT_I);
+        a.set_local(1);
+        let fits = a.new_label();
+        a.get_local(1);
+        g.i(a, COPY_ROWS);
+        a.branch(op::IFLE, fits);
+        g.i(a, COPY_ROWS);
+        a.set_local(1);
+        a.place(fits, false);
+        // mem.position = ptr + y * width * 4
+        g.mem(a);
+        g.slot(a, SLOT_COPY_PTR);
+        g.slot(a, SLOT_COPY_Y);
+        g.i(a, STAGE_W * 4);
+        a.op(op::MULTIPLY_I);
+        a.op(op::ADD_I);
+        g.set(a, "position");
+        // bd.setPixels(new Rectangle(0, y, W, rows), mem)
+        g.slot(a, SLOT_BD);
+        g.lex(a, "flash.geom", "Rectangle");
+        g.i(a, 0);
+        g.slot(a, SLOT_COPY_Y);
+        g.i(a, STAGE_W);
+        a.get_local(1);
+        a.construct(4);
+        g.mem(a);
+        g.callv(a, "setPixels", 2);
+        // y += rows; done at the bottom
+        g.slot(a, SLOT_COPY_Y);
+        a.get_local(1);
+        a.op(op::ADD_I);
+        g.set_slot(a, SLOT_COPY_Y);
+        let more = a.new_label();
+        g.slot(a, SLOT_COPY_Y);
+        g.slot(a, SLOT_BD);
+        g.get(a, "height");
+        a.branch(op::IFLT, more);
+        g.i(a, -1);
+        g.set_slot(a, SLOT_COPY_Y);
+        a.place(more, false);
+        a.op(op::RETURNVOID);
+    });
+
     g.method("apply_scroll", 0, |g, a| {
         g.slot(a, SLOT_BD);
         g.get(a, "height");
